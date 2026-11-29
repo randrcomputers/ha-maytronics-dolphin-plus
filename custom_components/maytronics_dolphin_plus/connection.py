@@ -119,16 +119,20 @@ class DolphinPlusBleConnection:
             await self._disconnect_locked()
 
     async def _disconnect_locked(self) -> None:
-        if self._client is None:
+        if self._client is not None:
+            try:
+                if self._client.is_connected:
+                    await self._client.disconnect()
+                    _LOGGER.debug("Dolphin Plus: BLE released")
+            except BleakError:
+                _LOGGER.debug("disconnect BleakError (ignored)", exc_info=True)
+            self._client = None
+            self._resolved = None
+        # Keep the local GATT server registered between BLE
+        # sessions. The power supply reads the host's GATT table once, at
+        # connect, so the server must exist BEFORE we connect.
+        if not self._shutting_down:
             return
-        try:
-            if self._client.is_connected:
-                await self._client.disconnect()
-                _LOGGER.debug("Dolphin Plus: BLE released")
-        except BleakError:
-            _LOGGER.debug("disconnect BleakError (ignored)", exc_info=True)
-        self._client = None
-        self._resolved = None
         self._iot_gatt_mode = None
         self._esphome_notify_service = None
         if self._iot_server is not None:
@@ -145,6 +149,9 @@ class DolphinPlusBleConnection:
             return self._client
 
         await self._disconnect_locked()
+        # Register the IoT GATT server before connecting (see above).
+        if self._transport_pref == TRANSPORT_IOT_GATT:
+            await self._setup_iot_gatt_send_locked()
         ble_device = await async_resolve_ble_device(self.hass, self.address)
         client = await establish_connection(
             BleakClientWithServiceCache,

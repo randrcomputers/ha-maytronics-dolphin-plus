@@ -28,7 +28,7 @@ class IotGattServer:
         self._service_path = f"{self._root}/service0"
         self._char_path = f"{self._service_path}/char0"
         self._desc_path = f"{self._char_path}/desc0"
-        self._app_path = f"{self._root}/app"
+        self._app_path = self._root  # BlueZ RegisterApplication only reads objects under this path
         self._bus: Any = None
         self._char: Any = None
         self._registered = False
