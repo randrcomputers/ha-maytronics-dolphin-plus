@@ -8,6 +8,7 @@ from homeassistant.components.number import NumberEntity, NumberMode
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory, UnitOfTime
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -104,6 +105,10 @@ class DolphinPlusCycleTimeNumber(CoordinatorEntity, NumberEntity):
             confirmed = await self.coordinator.async_refresh_until_field(
                 "cycle_time_min", minutes
             )
+            if confirmed is None:
+                raise HomeAssistantError(
+                    f"Pool robot did not confirm cycle time {minutes} min (no reply)"
+                )
             if confirmed != minutes:
                 _LOGGER.warning(
                     "Cycle time: %s min was sent but the robot reports %s; this"

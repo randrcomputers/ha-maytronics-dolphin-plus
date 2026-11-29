@@ -56,6 +56,14 @@ from .transport_discovery import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# After a failed BlueZ GATT server registration, wait this long before trying
+# again (each try opens a D-Bus connection; see code review finding 1).
+_IOT_REGISTER_RETRY_SEC = 300.0
+
+
+class StatusDeferred(HomeAssistantError):
+    """A status read was skipped because a command is waiting for the link."""
+
 _INTEGRATION_VERSION = "0.1.11"
 
 _BLE_CONNECT_TIMEOUT = 35.0
@@ -88,6 +96,7 @@ class DolphinPlusBleConnection:
         self._iot_server: IotGattServer | None = None
         self._iot_gatt_mode: str | None = None
         self._esphome_notify_service: str | None = None
+        self._iot_register_retry_at = 0.0
         self._shutting_down = False
 
     @property
@@ -133,6 +142,10 @@ class DolphinPlusBleConnection:
         # connect, so the server must exist BEFORE we connect.
         if not self._shutting_down:
             return
+        await self._drop_iot_backend_locked()
+
+    async def _drop_iot_backend_locked(self) -> None:
+        """Forget the IoT command backend so the next operation sets it up again."""
         self._iot_gatt_mode = None
         self._esphome_notify_service = None
         if self._iot_server is not None:
@@ -202,16 +215,27 @@ class DolphinPlusBleConnection:
         if backend == IOT_GATT_BACKEND_ESPHOME:
             prefer_bluez = False
 
-        if prefer_bluez:
+        now = asyncio.get_running_loop().time()
+        if prefer_bluez and now < self._iot_register_retry_at:
+            _LOGGER.debug(
+                "Dolphin Plus: BlueZ GATT server retry in %.0f s",
+                self._iot_register_retry_at - now,
+            )
+            prefer_bluez = False
+        elif prefer_bluez:
             server = IotGattServer(self._entry_id)
             try:
                 await server.register()
             except Exception as err:  # noqa: BLE001
+                self._iot_register_retry_at = now + _IOT_REGISTER_RETRY_SEC
                 _LOGGER.warning(
-                    "Dolphin Plus: local BlueZ GATT server registration failed (%s)",
+                    "Dolphin Plus: local BlueZ GATT server registration failed "
+                    "(%s); next try in %.0f s",
                     err,
+                    _IOT_REGISTER_RETRY_SEC,
                 )
             else:
+                self._iot_register_retry_at = 0.0
                 self._iot_server = server
                 self._iot_gatt_mode = "bluez"
                 _LOGGER.info(
@@ -338,6 +362,11 @@ class DolphinPlusBleConnection:
                         "Dolphin Plus: IoT GATT server notify unavailable; "
                         "trying client write fallback (often ignored by IoT PS)"
                     )
+                    if self._iot_gatt_mode == "bluez":
+                        # The power supply did not subscribe: BlueZ may have
+                        # restarted and dropped our app. Register again before
+                        # the next connect (code review finding 2).
+                        await self._drop_iot_backend_locked()
                     await self._write_payload(client, resolved, wire)
             else:
                 await self._write_payload(client, resolved, payload)
@@ -464,7 +493,7 @@ class DolphinPlusBleConnection:
 
     async def async_read_system_status(self) -> dict[str, int | None] | None:
         if self._command_waiters > 0:
-            return None
+            raise StatusDeferred("command waiting for the BLE link")
         spec = await self._ensure_spec()
         payload = build_system_status_request(spec)
         self._command_waiters += 1

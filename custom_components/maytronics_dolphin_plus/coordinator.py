@@ -9,9 +9,9 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .connection import DolphinPlusBleConnection
+from .connection import DolphinPlusBleConnection, StatusDeferred
 from .const import (
     CONTROL_CONFIRM_ATTEMPTS,
     CONTROL_CONFIRM_DELAY_SEC,
@@ -26,6 +26,9 @@ from .options import get_integration_options
 from .protocol import PowerState, sm_state_implies_power_on, sm_state_to_power_state
 
 _LOGGER = logging.getLogger(__name__)
+
+# Entities go unavailable after this many failed polls in a row (finding 5).
+_FAILED_POLLS_BEFORE_UNAVAILABLE = 3
 
 
 class DolphinPlusCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -42,6 +45,7 @@ class DolphinPlusCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         super().__init__(hass, _LOGGER, name=DOMAIN, update_interval=interval)
         self._session = session
         self._entry = entry
+        self._failed_polls = 0
 
     async def _async_update_data(self) -> dict[str, Any]:
         prev = self.data or {}
@@ -52,16 +56,24 @@ class DolphinPlusCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         try:
             status = await self._session.async_read_system_status()
+        except StatusDeferred:
+            _LOGGER.debug("Dolphin Plus: deferring poll (command waiting)")
+            return dict(prev)
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("Dolphin Plus coordinator update failed: %s", err)
+            status = None
+
+        if status is None:
+            self._failed_polls += 1
+            if self._failed_polls >= _FAILED_POLLS_BEFORE_UNAVAILABLE:
+                raise UpdateFailed(
+                    f"no status from the power supply in {self._failed_polls} polls"
+                )
             merged = dict(prev)
             merged["poll_ok"] = False
             return merged
 
-        if status is None:
-            merged = dict(prev)
-            merged["poll_ok"] = False
-            return merged
+        self._failed_polls = 0
 
         sm = status.get("sm_state")
         power = sm_state_to_power_state(sm if isinstance(sm, int) else None)
