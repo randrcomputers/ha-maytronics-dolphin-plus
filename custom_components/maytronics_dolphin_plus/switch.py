@@ -86,8 +86,10 @@ class DolphinPlusPowerSwitch(CoordinatorEntity, SwitchEntity):
             await self._session().async_startup()
             confirmed = await self.coordinator.async_refresh_until_power(True)
             if not confirmed:
+                await self.coordinator.async_request_refresh()
                 raise HomeAssistantError(
-                    "Pool robot did not confirm START (no reply from the power supply)"
+                    "Dolphin did not confirm START: no reply, or the power "
+                    "supply still reports off"
                 )
             await self.coordinator.async_request_refresh()
         finally:
@@ -101,8 +103,10 @@ class DolphinPlusPowerSwitch(CoordinatorEntity, SwitchEntity):
             await self._session().async_shutdown()
             confirmed = await self.coordinator.async_refresh_until_power(False)
             if not confirmed:
+                await self.coordinator.async_request_refresh()
                 raise HomeAssistantError(
-                    "Pool robot did not confirm STOP (no reply from the power supply)"
+                    "Dolphin did not confirm STOP: no reply, or the power "
+                    "supply still reports on"
                 )
             await self.coordinator.async_request_refresh()
         finally:

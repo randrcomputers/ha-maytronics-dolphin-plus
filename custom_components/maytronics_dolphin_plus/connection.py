@@ -57,12 +57,19 @@ from .transport_discovery import (
 _LOGGER = logging.getLogger(__name__)
 
 # After a failed BlueZ GATT server registration, wait this long before trying
-# again (each try opens a D-Bus connection; see code review finding 1).
+# again (each try opens a D-Bus connection).
 _IOT_REGISTER_RETRY_SEC = 300.0
+# Register the BlueZ GATT server again after this many sent commands in a row
+# got no reply (bluetoothd or the adapter may have restarted without BlueZ
+# ever calling StopNotify).
+_SILENT_REPLIES_BEFORE_REREGISTER = 2
+# Repeat the "command path unavailable" warning at most this often.
+_UNAVAILABLE_WARN_SEC = 300.0
 
 
 class StatusDeferred(HomeAssistantError):
     """A status read was skipped because a command is waiting for the link."""
+
 
 _INTEGRATION_VERSION = "0.1.11"
 
@@ -97,6 +104,9 @@ class DolphinPlusBleConnection:
         self._iot_gatt_mode: str | None = None
         self._esphome_notify_service: str | None = None
         self._iot_register_retry_at = 0.0
+        self._server_ready_at_connect = False
+        self._silent_replies = 0
+        self._unavailable_warned_at: float | None = None
         self._shutting_down = False
 
     @property
@@ -146,14 +156,15 @@ class DolphinPlusBleConnection:
 
     async def _drop_iot_backend_locked(self) -> None:
         """Forget the IoT command backend so the next operation sets it up again."""
+        server, self._iot_server = self._iot_server, None
         self._iot_gatt_mode = None
         self._esphome_notify_service = None
-        if self._iot_server is not None:
+        self._silent_replies = 0
+        if server is not None:
             try:
-                await self._iot_server.unregister()
+                await server.unregister()
             except Exception as err:  # noqa: BLE001
                 _LOGGER.debug("IoT GATT server cleanup: %s", err)
-            self._iot_server = None
 
     async def _ensure_connected_locked(self) -> BleakClientWithServiceCache:
         if self._shutting_down:
@@ -165,6 +176,10 @@ class DolphinPlusBleConnection:
         # Register the IoT GATT server before connecting (see above).
         if self._transport_pref == TRANSPORT_IOT_GATT:
             await self._setup_iot_gatt_send_locked()
+        # Only a server that existed before this connect can be blamed when the
+        # power supply does not subscribe (with transport "auto" the first
+        # connect registers it afterwards).
+        self._server_ready_at_connect = self._iot_gatt_mode == "bluez"
         ble_device = await async_resolve_ble_device(self.hass, self.address)
         client = await establish_connection(
             BleakClientWithServiceCache,
@@ -259,7 +274,11 @@ class DolphinPlusBleConnection:
                 "esphome/dolphin-plus-ble-proxy.yaml.example on your pool "
                 "proxy and select it in integration options."
             )
-        else:
+        elif (
+            self._unavailable_warned_at is None
+            or now - self._unavailable_warned_at >= _UNAVAILABLE_WARN_SEC
+        ):
+            self._unavailable_warned_at = now
             _LOGGER.warning(
                 "Dolphin Plus: IoT GATT command path unavailable. Use a USB "
                 "Bluetooth dongle on the HA host, or flash the dolphin-plus ESPHome "
@@ -362,10 +381,11 @@ class DolphinPlusBleConnection:
                         "Dolphin Plus: IoT GATT server notify unavailable; "
                         "trying client write fallback (often ignored by IoT PS)"
                     )
-                    if self._iot_gatt_mode == "bluez":
-                        # The power supply did not subscribe: BlueZ may have
+                    if self._iot_gatt_mode == "bluez" and self._server_ready_at_connect:
+                        # The power supply did not subscribe to a server that
+                        # was there before we connected: BlueZ may have
                         # restarted and dropped our app. Register again before
-                        # the next connect (code review finding 2).
+                        # the next connect.
                         await self._drop_iot_backend_locked()
                     await self._write_payload(client, resolved, wire)
             else:
@@ -375,8 +395,11 @@ class DolphinPlusBleConnection:
                 # Actuation commands (steering) never ACK; waiting on them can
                 # stall the command queue or drop the ACL link on some PWS.
                 return None
-            return await asyncio.wait_for(fut, timeout=timeout)
+            body = await asyncio.wait_for(fut, timeout=timeout)
+            self._silent_replies = 0
+            return body
         except asyncio.TimeoutError:
+            await self._note_silent_reply_locked(resolved)
             return None
         except BleakError as err:
             await self._release_after_operation_locked()
@@ -387,6 +410,19 @@ class DolphinPlusBleConnection:
             except BleakError:
                 _LOGGER.debug("stop_notify ignored", exc_info=True)
             await self._release_after_operation_locked()
+
+    async def _note_silent_reply_locked(self, resolved: ResolvedTransport) -> None:
+        """Re-register the GATT server after repeated sends with no reply."""
+        if not resolved.uses_gatt_server_write or self._iot_gatt_mode != "bluez":
+            return
+        self._silent_replies += 1
+        if self._silent_replies >= _SILENT_REPLIES_BEFORE_REREGISTER:
+            _LOGGER.warning(
+                "Dolphin Plus: no reply to %d commands in a row; registering the "
+                "local GATT server again",
+                self._silent_replies,
+            )
+            await self._drop_iot_backend_locked()
 
     async def _write_payload(
         self,
@@ -491,8 +527,16 @@ class DolphinPlusBleConnection:
             expect_response=False,
         )
 
-    async def async_read_system_status(self) -> dict[str, int | None] | None:
-        if self._command_waiters > 0:
+    async def async_read_system_status(
+        self, *, wait: bool = False
+    ) -> dict[str, int | None] | None:
+        """Read ``system_status``.
+
+        A scheduled poll (``wait=False``) gives way to a waiting command and
+        raises ``StatusDeferred``. A command's confirm read (``wait=True``)
+        queues for the link instead.
+        """
+        if self._command_waiters > 0 and not wait:
             raise StatusDeferred("command waiting for the BLE link")
         spec = await self._ensure_spec()
         payload = build_system_status_request(spec)

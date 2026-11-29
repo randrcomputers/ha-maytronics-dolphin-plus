@@ -129,7 +129,7 @@ class DolphinPlusCleaningModeSelect(CoordinatorEntity, SelectEntity):
             )
             if confirmed is None:
                 raise HomeAssistantError(
-                    f"Pool robot did not confirm clean mode {option} (no reply)"
+                    f"Dolphin did not confirm clean mode {option} (no reply)"
                 )
             if int(confirmed) != code:
                 raise HomeAssistantError(

@@ -107,7 +107,7 @@ class DolphinPlusCycleTimeNumber(CoordinatorEntity, NumberEntity):
             )
             if confirmed is None:
                 raise HomeAssistantError(
-                    f"Pool robot did not confirm cycle time {minutes} min (no reply)"
+                    f"Dolphin did not confirm cycle time {minutes} min (no reply)"
                 )
             if confirmed != minutes:
                 _LOGGER.warning(

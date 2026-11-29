@@ -27,7 +27,7 @@ from .protocol import PowerState, sm_state_implies_power_on, sm_state_to_power_s
 
 _LOGGER = logging.getLogger(__name__)
 
-# Entities go unavailable after this many failed polls in a row (finding 5).
+# Entities go unavailable after this many failed polls in a row.
 _FAILED_POLLS_BEFORE_UNAVAILABLE = 3
 
 
@@ -51,14 +51,12 @@ class DolphinPlusCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         prev = self.data or {}
 
         if self._session.command_active:
-            _LOGGER.debug("Dolphin Plus: deferring poll (command active)")
-            return dict(prev)
+            return self._deferred(prev)
 
         try:
             status = await self._session.async_read_system_status()
         except StatusDeferred:
-            _LOGGER.debug("Dolphin Plus: deferring poll (command waiting)")
-            return dict(prev)
+            return self._deferred(prev)
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("Dolphin Plus coordinator update failed: %s", err)
             status = None
@@ -88,6 +86,18 @@ class DolphinPlusCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         }
         return data
 
+    def _deferred(self, prev: dict[str, Any]) -> dict[str, Any]:
+        """Skip this poll for a command, without reporting a recovery."""
+        _LOGGER.debug("Dolphin Plus: deferring poll (command active)")
+        if not self.last_update_success:
+            # Still unreachable as far as we know: a skipped poll is not news.
+            raise UpdateFailed("poll deferred while the power supply is unreachable")
+        return dict(prev)
+
+    def _accept_confirm(self, data: dict[str, Any]) -> None:
+        self._failed_polls = 0
+        self.async_set_updated_data(data)
+
     async def async_refresh_until_power(
         self,
         expected_on: bool,
@@ -101,7 +111,7 @@ class DolphinPlusCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             elif attempt > 0:
                 await asyncio.sleep(delay_sec)
             try:
-                status = await self._session.async_read_system_status()
+                status = await self._session.async_read_system_status(wait=True)
             except Exception as err:  # noqa: BLE001
                 _LOGGER.debug("Dolphin Plus power confirm failed: %s", err)
                 status = None
@@ -112,7 +122,7 @@ class DolphinPlusCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if inferred is None:
                 continue
             if inferred == expected_on:
-                self.async_set_updated_data(
+                self._accept_confirm(
                     {
                         "poll_ok": True,
                         "sm_state": sm,
@@ -144,7 +154,7 @@ class DolphinPlusCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for attempt in range(max(1, attempts)):
             await asyncio.sleep(CONTROL_SETTLE_SEC if attempt == 0 else delay_sec)
             try:
-                status = await self._session.async_read_system_status()
+                status = await self._session.async_read_system_status(wait=True)
             except Exception as err:  # noqa: BLE001
                 _LOGGER.debug("Dolphin Plus write confirm failed: %s", err)
                 continue
@@ -152,8 +162,6 @@ class DolphinPlusCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 continue
             observed = status.get(key)
             if observed == expected:
-                self.async_set_updated_data(
-                    {**(self.data or {}), "poll_ok": True, **status}
-                )
+                self._accept_confirm({**(self.data or {}), "poll_ok": True, **status})
                 return observed
         return observed
