@@ -8,6 +8,7 @@ from typing import Any
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -85,11 +86,12 @@ class DolphinPlusPowerSwitch(CoordinatorEntity, SwitchEntity):
             await self._session().async_startup()
             confirmed = await self.coordinator.async_refresh_until_power(True)
             if not confirmed:
-                _LOGGER.warning(
-                    "Power on: STARTUP sent but sm_state did not confirm ON"
-                )
-            else:
                 await self.coordinator.async_request_refresh()
+                raise HomeAssistantError(
+                    "Dolphin did not confirm START: no reply, or the power "
+                    "supply still reports off"
+                )
+            await self.coordinator.async_request_refresh()
         finally:
             self._pending_target = None
             self.async_write_ha_state()
@@ -99,7 +101,13 @@ class DolphinPlusPowerSwitch(CoordinatorEntity, SwitchEntity):
         self.async_write_ha_state()
         try:
             await self._session().async_shutdown()
-            await self.coordinator.async_refresh_until_power(False)
+            confirmed = await self.coordinator.async_refresh_until_power(False)
+            if not confirmed:
+                await self.coordinator.async_request_refresh()
+                raise HomeAssistantError(
+                    "Dolphin did not confirm STOP: no reply, or the power "
+                    "supply still reports on"
+                )
             await self.coordinator.async_request_refresh()
         finally:
             self._pending_target = None

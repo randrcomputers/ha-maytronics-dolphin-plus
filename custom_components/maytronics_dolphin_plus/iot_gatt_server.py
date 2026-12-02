@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from typing import Any
 
@@ -13,10 +14,8 @@ _LOGGER = logging.getLogger(__name__)
 BLUEZ = "org.bluez"
 GATT_MANAGER = "org.bluez.GattManager1"
 GATT_CHRC = "org.bluez.GattCharacteristic1"
-GATT_DESC = "org.bluez.GattDescriptor1"
 GATT_SERVICE = "org.bluez.GattService1"
 DBUS_OM = "org.freedesktop.DBus.ObjectManager"
-CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"
 
 
 class IotGattServer:
@@ -27,9 +26,9 @@ class IotGattServer:
         self._root = f"/org/maytronics/dolphin_plus/{safe}"
         self._service_path = f"{self._root}/service0"
         self._char_path = f"{self._service_path}/char0"
-        self._desc_path = f"{self._char_path}/desc0"
-        self._app_path = f"{self._root}/app"
+        self._app_path = self._root  # BlueZ RegisterApplication only reads objects under this path
         self._bus: Any = None
+        self._bus_candidate: Any = None
         self._char: Any = None
         self._registered = False
 
@@ -38,6 +37,23 @@ class IotGattServer:
         return bool(self._char and self._char._notifying)
 
     async def register(self) -> None:
+        """Register on BlueZ; never leave a D-Bus connection open on failure."""
+        if self._registered:
+            return
+        self._bus_candidate = None
+        try:
+            async with asyncio.timeout(10):
+                await self._register_inner()
+        except BaseException:
+            bus = self._bus_candidate
+            if bus is not None and not self._registered:
+                with contextlib.suppress(Exception):
+                    bus.disconnect()
+            raise
+        finally:
+            self._bus_candidate = None
+
+    async def _register_inner(self) -> None:
         if self._registered:
             return
         try:
@@ -48,45 +64,15 @@ class IotGattServer:
         except ImportError as err:
             raise RuntimeError("dbus_fast is required for IoT GATT server mode") from err
 
-        bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+        bus = MessageBus(bus_type=BusType.SYSTEM)
+        self._bus_candidate = bus
+        await bus.connect()
         char_holder: dict[str, Any] = {}
 
-        class _Desc(ServiceInterface):
-            def __init__(self, char_path: str) -> None:
-                super().__init__(GATT_DESC)
-                self._char_path = char_path
-
-            @dbus_property(access=PropertyAccess.READ)
-            def UUID(self) -> "s":  # type: ignore[valid-type]
-                return CCCD_UUID
-
-            @dbus_property(access=PropertyAccess.READ)
-            def Characteristic(self) -> "o":  # type: ignore[valid-type]
-                return self._char_path
-
-            @dbus_property(access=PropertyAccess.READ)
-            def Flags(self) -> "as":  # type: ignore[valid-type]
-                return ["read", "write"]
-
-            @method()
-            def ReadValue(self, options: "a{sv}") -> "ay":  # type: ignore[valid-type]  # noqa: ARG002
-                return bytes([0x00, 0x00])
-
-            @method()
-            def WriteValue(self, value: "ay", options: "a{sv}") -> "":  # type: ignore[valid-type]  # noqa: ARG002
-                if value and value[0] & 0x01:
-                    char_holder["iface"]._notifying = True
-                    _LOGGER.info(
-                        "Dolphin Plus: robot subscribed to local IoT GATT server"
-                    )
-                else:
-                    char_holder["iface"]._notifying = False
-
         class _Char(ServiceInterface):
-            def __init__(self, service_path: str, desc_path: str) -> None:
+            def __init__(self, service_path: str) -> None:
                 super().__init__(GATT_CHRC)
                 self._service_path = service_path
-                self._desc_path = desc_path
                 self._notifying = False
                 self._value = bytearray()
 
@@ -101,10 +87,6 @@ class IotGattServer:
             @dbus_property(access=PropertyAccess.READ)
             def Flags(self) -> "as":  # type: ignore[valid-type]
                 return ["notify"]
-
-            @dbus_property(access=PropertyAccess.READ)
-            def Descriptors(self) -> "ao":  # type: ignore[valid-type]
-                return [self._desc_path]
 
             @dbus_property(access=PropertyAccess.READ)
             def Value(self) -> "ay":  # type: ignore[valid-type]
@@ -142,12 +124,10 @@ class IotGattServer:
                 self,
                 service_path: str,
                 char_path: str,
-                desc_path: str,
             ) -> None:
                 super().__init__(DBUS_OM)
                 self._service_path = service_path
                 self._char_path = char_path
-                self._desc_path = desc_path
 
             @method()
             def GetManagedObjects(self) -> "a{oa{sa{sv}}}":  # type: ignore[valid-type]
@@ -164,29 +144,19 @@ class IotGattServer:
                             "UUID": Variant("s", IOT_NOTIFY_UUID),
                             "Service": Variant("o", self._service_path),
                             "Flags": Variant("as", ["notify"]),
-                            "Descriptors": Variant("ao", [self._desc_path]),
-                        }
-                    },
-                    self._desc_path: {
-                        GATT_DESC: {
-                            "UUID": Variant("s", CCCD_UUID),
-                            "Characteristic": Variant("o", self._char_path),
-                            "Flags": Variant("as", ["read", "write"]),
                         }
                     },
                 }
 
-        desc = _Desc(self._char_path)
-        char = _Char(self._service_path, self._desc_path)
+        char = _Char(self._service_path)
         char_holder["iface"] = char
         service = _Service(self._service_path, self._char_path)
-        app = _App(self._service_path, self._char_path, self._desc_path)
+        app = _App(self._service_path, self._char_path)
 
         for path, iface in (
             (self._app_path, app),
             (self._service_path, service),
             (self._char_path, char),
-            (self._desc_path, desc),
         ):
             bus.export(path, iface)
 
@@ -237,14 +207,20 @@ class IotGattServer:
     async def unregister(self) -> None:
         if not self._registered or self._bus is None:
             return
-        try:
-            adapter = await self._find_adapter(self._bus)
-            mgr = self._bus.get_proxy_object(
-                BLUEZ, adapter, await self._bus.introspect(BLUEZ, adapter)
-            ).get_interface(GATT_MANAGER)
-            await mgr.call_unregister_application(self._app_path)
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.debug("IoT GATT server unregister: %s", err)
+        bus = self._bus
         self._registered = False
         self._bus = None
         self._char = None
+        try:
+            async with asyncio.timeout(10):
+                adapter = await self._find_adapter(bus)
+                mgr = bus.get_proxy_object(
+                    BLUEZ, adapter, await bus.introspect(BLUEZ, adapter)
+                ).get_interface(GATT_MANAGER)
+                await mgr.call_unregister_application(self._app_path)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("IoT GATT server unregister: %s", err)
+        finally:
+            # BlueZ also drops the app when this bus connection closes.
+            with contextlib.suppress(Exception):
+                bus.disconnect()

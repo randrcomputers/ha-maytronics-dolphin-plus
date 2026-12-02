@@ -9,9 +9,9 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .connection import DolphinPlusBleConnection
+from .connection import DolphinPlusBleConnection, StatusDeferred
 from .const import (
     CONTROL_CONFIRM_ATTEMPTS,
     CONTROL_CONFIRM_DELAY_SEC,
@@ -26,6 +26,9 @@ from .options import get_integration_options
 from .protocol import PowerState, sm_state_implies_power_on, sm_state_to_power_state
 
 _LOGGER = logging.getLogger(__name__)
+
+# Entities go unavailable after this many failed polls in a row.
+_FAILED_POLLS_BEFORE_UNAVAILABLE = 3
 
 
 class DolphinPlusCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -42,26 +45,33 @@ class DolphinPlusCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         super().__init__(hass, _LOGGER, name=DOMAIN, update_interval=interval)
         self._session = session
         self._entry = entry
+        self._failed_polls = 0
 
     async def _async_update_data(self) -> dict[str, Any]:
         prev = self.data or {}
 
         if self._session.command_active:
-            _LOGGER.debug("Dolphin Plus: deferring poll (command active)")
-            return dict(prev)
+            return self._deferred(prev)
 
         try:
             status = await self._session.async_read_system_status()
+        except StatusDeferred:
+            return self._deferred(prev)
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("Dolphin Plus coordinator update failed: %s", err)
+            status = None
+
+        if status is None:
+            self._failed_polls += 1
+            if self._failed_polls >= _FAILED_POLLS_BEFORE_UNAVAILABLE:
+                raise UpdateFailed(
+                    f"no status from the power supply in {self._failed_polls} polls"
+                )
             merged = dict(prev)
             merged["poll_ok"] = False
             return merged
 
-        if status is None:
-            merged = dict(prev)
-            merged["poll_ok"] = False
-            return merged
+        self._failed_polls = 0
 
         sm = status.get("sm_state")
         power = sm_state_to_power_state(sm if isinstance(sm, int) else None)
@@ -76,6 +86,18 @@ class DolphinPlusCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         }
         return data
 
+    def _deferred(self, prev: dict[str, Any]) -> dict[str, Any]:
+        """Skip this poll for a command, without reporting a recovery."""
+        _LOGGER.debug("Dolphin Plus: deferring poll (command active)")
+        if not self.last_update_success:
+            # Still unreachable as far as we know: a skipped poll is not news.
+            raise UpdateFailed("poll deferred while the power supply is unreachable")
+        return dict(prev)
+
+    def _accept_confirm(self, data: dict[str, Any]) -> None:
+        self._failed_polls = 0
+        self.async_set_updated_data(data)
+
     async def async_refresh_until_power(
         self,
         expected_on: bool,
@@ -89,7 +111,7 @@ class DolphinPlusCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             elif attempt > 0:
                 await asyncio.sleep(delay_sec)
             try:
-                status = await self._session.async_read_system_status()
+                status = await self._session.async_read_system_status(wait=True)
             except Exception as err:  # noqa: BLE001
                 _LOGGER.debug("Dolphin Plus power confirm failed: %s", err)
                 status = None
@@ -100,7 +122,7 @@ class DolphinPlusCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if inferred is None:
                 continue
             if inferred == expected_on:
-                self.async_set_updated_data(
+                self._accept_confirm(
                     {
                         "poll_ok": True,
                         "sm_state": sm,
@@ -132,7 +154,7 @@ class DolphinPlusCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for attempt in range(max(1, attempts)):
             await asyncio.sleep(CONTROL_SETTLE_SEC if attempt == 0 else delay_sec)
             try:
-                status = await self._session.async_read_system_status()
+                status = await self._session.async_read_system_status(wait=True)
             except Exception as err:  # noqa: BLE001
                 _LOGGER.debug("Dolphin Plus write confirm failed: %s", err)
                 continue
@@ -140,8 +162,6 @@ class DolphinPlusCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 continue
             observed = status.get(key)
             if observed == expected:
-                self.async_set_updated_data(
-                    {**(self.data or {}), "poll_ok": True, **status}
-                )
+                self._accept_confirm({**(self.data or {}), "poll_ok": True, **status})
                 return observed
         return observed

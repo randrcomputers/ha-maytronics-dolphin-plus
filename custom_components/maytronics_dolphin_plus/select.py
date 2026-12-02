@@ -9,6 +9,7 @@ from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -126,11 +127,14 @@ class DolphinPlusCleaningModeSelect(CoordinatorEntity, SelectEntity):
             confirmed = await self.coordinator.async_refresh_until_field(
                 "cleaning_mode", code
             )
-            if confirmed is not None and int(confirmed) != code:
-                _LOGGER.warning(
-                    "Cleaning mode: %s was sent but the robot reports %s",
-                    option,
-                    CLEAN_MODE_NAMES.get(int(confirmed), confirmed),
+            if confirmed is None:
+                raise HomeAssistantError(
+                    f"Dolphin did not confirm clean mode {option} (no reply)"
+                )
+            if int(confirmed) != code:
+                raise HomeAssistantError(
+                    f"Clean mode {option} was sent but the robot reports "
+                    f"{CLEAN_MODE_NAMES.get(int(confirmed), confirmed)}"
                 )
         finally:
             self._pending = None
