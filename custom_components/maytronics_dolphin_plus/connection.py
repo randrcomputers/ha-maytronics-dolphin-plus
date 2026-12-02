@@ -71,7 +71,7 @@ class StatusDeferred(HomeAssistantError):
     """A status read was skipped because a command is waiting for the link."""
 
 
-_INTEGRATION_VERSION = "0.1.11"
+_INTEGRATION_VERSION = "0.1.12"
 
 _BLE_CONNECT_TIMEOUT = 35.0
 _NOTIFY_TIMEOUT = 4.0

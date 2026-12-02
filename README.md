@@ -1,7 +1,7 @@
 # Maytronics Dolphin Plus (BLE) for Home Assistant
 
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://github.com/hacs/integration)
-[![version](https://img.shields.io/badge/version-0.1.11-blue)](https://github.com/randrcomputers/ha-maytronics-dolphin-plus/releases)
+[![version](https://img.shields.io/badge/version-0.1.12-blue)](https://github.com/randrcomputers/ha-maytronics-dolphin-plus/releases)
 
 Community integration for **Maytronics Dolphin** robots paired with the **MyDolphin Plus** app (v3.x). Control power and read status locally over Bluetooth — no cloud account required for BLE control.
 
@@ -13,7 +13,7 @@ Community integration for **Maytronics Dolphin** robots paired with the **MyDolp
 
 The maintainer only owns a **legacy** (MyDolphin / `FFF0`) robot and **cannot** personally verify every Plus / IoT power supply. This integration advances with **community testing and PRs**.
 
-Recent community fix: options / configure UI works on **Home Assistant 2026.7** as of **v0.1.10** ([#3](https://github.com/randrcomputers/ha-maytronics-dolphin-plus/pull/3)). **v0.1.11** adds the status and control work exercised live on an AW5 / M7-class power supply.
+Recent community fix: options / configure UI works on **Home Assistant 2026.7** as of **v0.1.10** ([#3](https://github.com/randrcomputers/ha-maytronics-dolphin-plus/pull/3)). **v0.1.12** makes the local BlueZ GATT server register before connect ([#9](https://github.com/randrcomputers/ha-maytronics-dolphin-plus/pull/9)) and updates the ESPHome notify script for current ESPHome ([#10](https://github.com/randrcomputers/ha-maytronics-dolphin-plus/issues/10)).
 
 IoT PSU command path needs a radio that can host the mirrored GATT server (HA dongle near the PSU, or ESPHome add-on) — a stock proxy alone is not enough for commands. Reports, logs, and pull requests are welcome via [issues](https://github.com/randrcomputers/ha-maytronics-dolphin-plus/issues).
 
@@ -23,7 +23,7 @@ IoT PSU command path needs a radio that can host the mirrored GATT server (HA do
 
 ---
 
-## What you get (v0.1.11)
+## What you get (v0.1.12)
 
 | Feature | Status |
 |---------|--------|
@@ -34,7 +34,8 @@ IoT PSU command path needs a radio that can host the mirrored GATT server (HA do
 | **Drive** | `maytronics_dolphin_plus.drive` (max 5 s, then stop and leave remote mode), `quit_manual_drive`, `reset_filter_indicator` |
 | **Short BLE sessions** | Connect per command/poll, then disconnect (same pattern as the legacy integration) |
 | **Options flow** | Fixed for HA 2026.7+ ([#3](https://github.com/randrcomputers/ha-maytronics-dolphin-plus/pull/3)) |
-| **ESPHome proxy YAML** | Builds on ESPHome 2026.10+ |
+| **Local BlueZ** | GATT server is registered before connect and kept registered ([#9](https://github.com/randrcomputers/ha-maytronics-dolphin-plus/pull/9)) |
+| **ESPHome proxy YAML** | Builds on ESPHome 2026.10+. Script uses `set_value(std::move(...))` and waits 250ms so the power supply can subscribe ([#10](https://github.com/randrcomputers/ha-maytronics-dolphin-plus/issues/10)) |
 | Schedule, autoclean, Pool Cleaner Card | Not yet |
 
 ---
@@ -112,14 +113,14 @@ You do **not** need both integrations unless you own two different robots.
 
 ---
 
-## Bluetooth & proxies (v0.1.11+)
+## Bluetooth & proxies (v0.1.12+)
 
-IoT PSU robots need commands sent via a **mirrored GATT server** (`fd5abba0` / `fd5abba1` notify), not a normal client write. Payloads are ASCII envelopes (`03:<hex>`), matching the Plus app / proven ESPHome implementations. Reflash the GATT add-on from this release if the proxy YAML fails to compile on ESPHome 2026.10 or newer.
+IoT PSU robots need commands sent via a **mirrored GATT server** (`fd5abba0` / `fd5abba1` notify), not a normal client write. Payloads are ASCII envelopes (`03:<hex>`), matching the Plus app / proven ESPHome implementations. Reflash the GATT add-on from this release so the script uses `set_value(std::move(...))` and waits 250ms before notify.
 
 | Backend | When to use | Setup |
 |---------|-------------|--------|
 | **Auto** (default) | Try dongle first, fall back to ESPHome | Configure ESPHome proxy if you use proxies |
-| **Local BlueZ** | USB or built-in Bluetooth on the HA host | None — works on HA OS with a pool-range dongle |
+| **Local BlueZ** | USB or built-in Bluetooth on the HA host | None — v0.1.12 registers the GATT server before connect |
 | **ESPHome proxy** | Bluetooth proxy only (no HA dongle) | Flash [`esphome/dolphin-plus-ble-proxy.yaml.example`](esphome/dolphin-plus-ble-proxy.yaml.example) on your pool ESP32 |
 
 **Proxy setup (summary):**
@@ -156,6 +157,7 @@ logger:
 
 | Version | Notes |
 |---------|--------|
+| **0.1.12** | Local BlueZ GATT server registers before connect and stays registered ([#9](https://github.com/randrcomputers/ha-maytronics-dolphin-plus/pull/9), M400 on a Pi adapter). Entities go unavailable after 3 missed polls. ESPHome script uses `set_value(std::move(...))` and a 250ms subscribe delay ([#10](https://github.com/randrcomputers/ha-maytronics-dolphin-plus/issues/10), S400). |
 | **0.1.11** | AW5/M7 status frames whose length includes the checksum; full `system_status` sensors; cleaning-mode select (starts the cycle), cycle time, drive / quit / reset-filter; ESPHome 2026.10 GATT add-on compile fix. From [@bundabrg-hermes](https://github.com/bundabrg-hermes/ha-maytronics-dolphin-plus), run live on an AW5. |
 | **0.1.10** | Options flow for HA 2026.7 ([#3](https://github.com/randrcomputers/ha-maytronics-dolphin-plus/pull/3)); drop tracked `__pycache__` |
 | **0.1.9** | IoT notify ASCII envelope (`03:<hex>`); status ACK offset; ESPHome / BlueZ backends |

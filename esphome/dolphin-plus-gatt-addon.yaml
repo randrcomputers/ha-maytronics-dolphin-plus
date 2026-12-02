@@ -26,12 +26,17 @@ script:
     parameters:
       payload: int[]
     then:
+      # The power supply subscribes after the link comes up. ESPHome drops a
+      # notify for a client that has not subscribed yet, with no error.
+      # 100ms still missed on an S400; 250ms was reliable.
+      - delay: 250ms
       - lambda: |-
           std::vector<uint8_t> bytes;
+          bytes.reserve(payload.size());
           for (int b : payload) {
             bytes.push_back((uint8_t)(b & 0xFF));
           }
-          id(dolphin_iot_cmd)->set_value(bytes);
+          id(dolphin_iot_cmd)->set_value(std::move(bytes));
       - ble_server.characteristic.notify:
           id: dolphin_iot_cmd
 
